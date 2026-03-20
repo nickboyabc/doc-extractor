@@ -36,11 +36,46 @@ class Worker(QThread):
         self.model = model
         self.doc_type = doc_type
         self.user_requirement = user_requirement
+        self._is_paused = False
+        self._is_stopped = False
+
+    @property
+    def is_paused(self):
+        return self._is_paused
+
+    def pause(self):
+        """暂停处理"""
+        self._is_paused = True
+
+    def resume(self):
+        """继续处理"""
+        self._is_paused = False
+
+    def stop(self):
+        """停止处理"""
+        self._is_stopped = True
+        self._is_paused = False
+
+    def _check_pause_and_stop(self):
+        """检查暂停和停止状态，返回True表示应该停止"""
+        # 检查暂停
+        while self._is_paused and not self._is_stopped:
+            self.usleep(100)  # 暂停时每100ms检查一次
+        # 检查停止
+        return self._is_stopped
+
+    def usleep(self, ms):
+        """微秒级睡眠（用于暂停等待）"""
+        import time
+        time.sleep(ms / 1000.0)
 
     def run(self):
         try:
-            self._process()
-            self.finished.emit(True, "处理完成！")
+            result = self._process()
+            if self._is_stopped:
+                self.finished.emit(True, "处理已停止（已保存已处理的数据）")
+            else:
+                self.finished.emit(True, "处理完成！")
         except Exception as e:
             self.finished.emit(False, f"处理失败: {str(e)}")
 
@@ -55,28 +90,192 @@ class Worker(QThread):
         if not files:
             self.log.emit("未找到任何PDF或图片文件")
             self.finished.emit(True, "未找到文件")
-            return
+            return "no_files"
 
         total = len(files)
         self.log.emit(f"找到 {total} 个文件")
 
-        # 选择提示词
+        # 选择处理方式
         if self.doc_type == "invoice":
             prompt = INVOICE_PROMPT
             self._process_files(files, api_client, aggregator, prompt)
+        elif self.doc_type == "table":
+            # 表格模式：先分析表格结构，再批量提取
+            self._process_table_mode(files, api_client, aggregator, file_proc)
         else:
-            # 其他类型：先分析第一张图片，再批量提取
+            # 文本模式：先分析文档结构，再批量提取
             self._process_with_analysis(files, api_client, aggregator, file_proc)
 
-        # 导出Excel
+        # 导出Excel（使用增量保存已生成的文件）
         self.log.emit("正在导出Excel...")
-        output_file = aggregator.export_to_excel(self.folder)
+        output_file = aggregator.get_output_file()
 
         if output_file:
             self.log.emit(f"结果已保存到: {output_file.name}")
             self.progress.emit(total, total, "处理完成")
         else:
             self.log.emit("没有可导出的结果")
+
+    def _process_table_mode(self, files, api_client, aggregator, file_proc):
+        """
+        表格模式处理：先分析表格结构，再批量提取
+
+        核心逻辑：
+        1. 分析第一张图片获取表格结构（表头列）
+        2. 结合用户需求，AI匹配需要提取的列
+        3. 批量提取数据（第一页提取表头+数据，后续页只提取数据）
+        """
+        from presets import ANALYZE_TABLE_PROMPT, TABLE_EXTRACT_PROMPT, TABLE_MATCH_PROMPT
+
+        self.log.emit("=" * 60)
+        self.log.emit("【表格模式】分析表格结构")
+
+        first_file = files[0]
+        self.log.emit(f"分析文件: {first_file.original_path.name}")
+
+        # 读取第一张图片
+        try:
+            if first_file.file_type == "pdf":
+                image_data_list = file_proc.convert_pdf_to_images(first_file.original_path)
+                first_image = image_data_list[0]
+                first_images = image_data_list
+            else:
+                with open(first_file.original_path, 'rb') as f:
+                    first_image = f.read()
+                first_images = [first_image]
+        except Exception as e:
+            self.log.emit(f"读取文件失败: {e}")
+            self.finished.emit(False, f"读取文件失败: {e}")
+            return
+
+        self.log.emit(f"用户需求: {self.user_requirement}")
+
+        if first_image:
+            # 分析表格结构
+            self.log.emit("分析表格结构...")
+            analysis_result = api_client.extract_single_image(first_image, ANALYZE_TABLE_PROMPT, "image/png")
+            self.log.emit(f"分析结果: {analysis_result}")
+
+            table_headers = analysis_result.get("表头", [])
+            if not table_headers:
+                self.log.emit("未检测到表头，使用默认列名")
+                table_headers = [f"列{i+1}" for i in range(10)]
+
+            self.log.emit(f"检测到表头 ({len(table_headers)} 列): {table_headers}")
+
+            # AI匹配：用户需求 + 实际表头 → 决定提取哪些列
+            self.log.emit("【字段匹配】")
+            matched_columns = self._match_table_columns(
+                api_client, self.user_requirement, table_headers, first_image
+            )
+            self.log.emit(f"匹配结果: {matched_columns}")
+
+            self.log.emit(f"\n共 {len(matched_columns)} 个提取列")
+            self.log.emit("=" * 60)
+            self.log.emit("【批量提取】\n")
+
+            # 批量提取
+            all_rows = []
+            page_global = 0
+
+            # 第一个文件的每一页
+            for img_idx, img_data in enumerate(first_images, 1):
+                if self._check_pause_and_stop():
+                    return
+                page_global += 1
+                self.progress.emit(img_idx, len(first_images), f"处理第{page_global}页")
+                self.log.emit(f"[1/{len(files)}] {first_file.original_path.name} 第{page_global}页")
+
+                mime_type = "image/png" if first_file.file_type == "pdf" else "image/jpeg"
+                extract_prompt = TABLE_EXTRACT_PROMPT(
+                    ", ".join(table_headers),
+                    page_global,
+                    matched_columns
+                )
+                extract_prompt = extract_prompt.replace("文件名", first_file.original_path.name)
+
+                try:
+                    result = api_client.extract_single_image(img_data, extract_prompt, mime_type)
+                    if isinstance(result, list):
+                        self.log.emit(f"  提取到 {len(result)} 行数据")
+                        all_rows.extend(result)
+                    else:
+                        self.log.emit(f"  结果格式异常")
+                except Exception as e:
+                    self.log.emit(f"  提取失败: {e}")
+
+            # 后续文件的每一页
+            for file_idx, file_item in enumerate(files[1:], 2):
+                if self._check_pause_and_stop():
+                    return
+                self.log.emit(f"[{file_idx}/{len(files)}] {file_item.original_path.name}")
+
+                try:
+                    if file_item.file_type == "pdf":
+                        image_data_list = file_proc.convert_pdf_to_images(file_item.original_path)
+                    else:
+                        with open(file_item.original_path, 'rb') as f:
+                            image_data_list = [f.read()]
+
+                    for page_idx, img_data in enumerate(image_data_list, 1):
+                        page_global += 1
+                        self.progress.emit(page_global, page_global, f"处理第{page_global}页")
+                        self.log.emit(f"  第{page_global}页...")
+
+                        mime_type = "image/png" if file_item.file_type == "pdf" else "image/jpeg"
+                        extract_prompt = TABLE_EXTRACT_PROMPT(
+                            ", ".join(table_headers),
+                            page_global,
+                            matched_columns
+                        )
+                        extract_prompt = extract_prompt.replace("文件名", file_item.original_path.name)
+
+                        result = api_client.extract_single_image(img_data, extract_prompt, mime_type)
+                        if isinstance(result, list):
+                            self.log.emit(f"  提取到 {len(result)} 行数据")
+                            all_rows.extend(result)
+                        else:
+                            self.log.emit(f"  结果格式异常")
+
+                except Exception as e:
+                    self.log.emit(f"  错误: {e}")
+
+            # 合并到aggregator
+            self.log.emit(f"\n共提取 {len(all_rows)} 行数据")
+            aggregator.add_table_rows(all_rows)
+
+            # 增量保存
+            aggregator.set_output_dir(self.folder)
+            output_file = aggregator.save_incremental()
+            if output_file:
+                self.log.emit(f"已保存到: {output_file.name}")
+
+            # 重命名所有已处理的文件
+            for f in files:
+                self._mark_file_as_extracted(f.original_path)
+
+    def _match_table_columns(self, api_client, user_requirement, table_headers, image_data):
+        """AI匹配表格列"""
+        from presets import TABLE_MATCH_PROMPT
+
+        headers_str = "、".join(table_headers)
+        match_prompt = TABLE_MATCH_PROMPT(user_requirement, headers_str)
+
+        try:
+            result = api_client.extract_single_image(image_data, match_prompt, "image/png")
+            matched_columns = result.get("matched_columns", [])
+
+            if matched_columns:
+                # 过滤，只保留在 table_headers 中存在的列
+                valid_columns = [c for c in matched_columns if c in table_headers]
+                if valid_columns:
+                    return valid_columns
+        except Exception as e:
+            self.log.emit(f"AI匹配失败: {e}")
+
+        # 降级：返回所有列
+        self.log.emit("AI匹配降级，返回所有表头列")
+        return table_headers
 
     def _process_with_analysis(self, files, api_client, aggregator, file_proc):
         """
@@ -109,7 +308,7 @@ class Worker(QThread):
         user_requirement = self.user_requirement.strip()
         if user_requirement.startswith("提取"):
             user_requirement = user_requirement[2:].strip()
-        self.log.emit(f"用户需求: {user_requirement}")
+        self.log.emit(f"用户需求: {user_requirement if user_requirement else '(未指定，将提取全部字段)'}")
 
         if first_image:
             # 分析第一张图片获取文档结构
@@ -121,10 +320,15 @@ class Worker(QThread):
             doc_type_name = analysis_result.get("文档类型", "文档")
 
             if analysis_fields:
-                # 智能匹配：用户口语化需求 + 实际字段列表 -> AI理解并匹配
-                matched_fields = self._match_user_to_real_fields(
-                    user_requirement, analysis_fields, doc_type_name
-                )
+                # 如果用户没有指定需求，直接使用所有分析出的字段
+                if not user_requirement:
+                    matched_fields = analysis_fields
+                    self.log.emit(f"【未指定需求，使用全部字段】: {len(matched_fields)} 个")
+                else:
+                    # 智能匹配：用户口语化需求 + 实际字段列表 -> AI理解并匹配
+                    matched_fields = self._match_user_to_real_fields(
+                        user_requirement, analysis_fields, doc_type_name, first_image
+                    )
                 self.log.emit(f"【匹配结果】: {matched_fields}")
 
                 # 生成提取提示词
@@ -241,7 +445,7 @@ class Worker(QThread):
 
         return prompt
 
-    def _match_user_to_real_fields(self, user_requirement: str, real_fields: list, doc_type: str) -> list:
+    def _match_user_to_real_fields(self, user_requirement: str, real_fields: list, doc_type: str, image_data: bytes = None) -> list:
         """
         智能匹配：将用户口语化需求匹配到文档实际字段名
 
@@ -249,6 +453,7 @@ class Worker(QThread):
             user_requirement: 用户输入的口语化描述（如"日期，付款方，总金额"）
             real_fields: 文档实际字段列表
             doc_type: 文档类型
+            image_data: 第一张图片数据（用于AI匹配）
 
         Returns:
             匹配后的实际字段名列表
@@ -274,10 +479,11 @@ class Worker(QThread):
 - "收款方" → "收款单位" 或 "收款方名称"
 - "总金额"、"金额" → "合计金额" 或 "审批金额" 或 "结算金额"
 - "日期" → "日期" 或 "开票日期" 等包含日期的字段
+- "完整全面"、"尽可能完整" → 返回所有关键业务字段
 
 注意：
 1. 一个用户需求可能对应多个实际字段
-2. 如果用户描述模糊，优先匹配最常见的字段
+2. 如果用户描述模糊或要求"完整全面"，应返回所有关键业务字段
 3. 如果确实无法匹配，返回用户描述中明确提到的关键词
 
 输出格式（只返回JSON）：
@@ -288,23 +494,19 @@ class Worker(QThread):
 只返回JSON，不要其他文字。"""
 
         try:
-            matched = self._ai_match_fields(user_requirement, real_fields, doc_type, match_prompt)
+            matched = self._ai_match_fields(user_requirement, real_fields, doc_type, match_prompt, image_data)
             return matched
         except Exception as e:
             self.log.emit(f"匹配过程出错: {e}，使用规则匹配")
             return self._rule_based_match(user_requirement, real_fields)
 
-    def _ai_match_fields(self, user_requirement: str, real_fields: list, doc_type: str, prompt: str) -> list:
+    def _ai_match_fields(self, user_requirement: str, real_fields: list, doc_type: str, prompt: str, image_data: bytes = None) -> list:
         """
-        调用AI进行字段匹配（基于字符串描述）
+        调用AI进行字段匹配（使用真实图片）
         """
-        # 构建简化的匹配请求
-        # 由于API需要图片，我们构造一个最小的有效PNG（11x11灰色）
-        import base64
-        # 11x11 灰色 PNG (满足最小尺寸要求)
-        tiny_png = base64.b64decode(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPj/HwADBwIABuQYVHgAAAABJRU5ErkJggg=="
-        )
+        if not image_data:
+            self.log.emit("AI匹配：无图片数据，降级到规则匹配")
+            return self._rule_based_match(user_requirement, real_fields)
 
         try:
             # 临时创建一个APIClient用于文本分析
@@ -316,7 +518,8 @@ class Worker(QThread):
             model = config.get("api", {}).get("model", "qwen3.5-plus")
 
             temp_api = APIClient(api_key, base_url, model)
-            result = temp_api.extract_single_image(tiny_png, prompt, "image/png")
+            # 使用真实图片进行AI匹配
+            result = temp_api.extract_single_image(image_data, prompt, "image/png")
 
             # 解析匹配结果 - 新格式是 {"matched_fields": [...]}
             matched_fields = result.get("matched_fields", [])
@@ -428,11 +631,15 @@ class Worker(QThread):
 
         # 处理第一张（如果需要）
         if first_file:
+            if self._check_pause_and_stop():
+                return
             self._process_single_file(first_file, api_client, aggregator, prompt, file_num, total, file_proc)
             file_num += 1
 
         # 处理剩余文件
         for idx, file_item in enumerate(files):
+            if self._check_pause_and_stop():
+                return
             current = file_num + idx
             self._process_single_file(file_item, api_client, aggregator, prompt, current, total, file_proc)
 
@@ -467,12 +674,41 @@ class Worker(QThread):
 
             self.log.emit("  完成")
 
+            # 增量保存：每处理完一个文件就写入Excel
+            aggregator.set_output_dir(self.folder)
+            output_file = aggregator.save_incremental()
+            if output_file:
+                self.log.emit(f"  已保存到: {output_file.name}")
+
+            # 重命名原文件：添加"_已提取"后缀
+            self._mark_file_as_extracted(file_item.original_path)
+
         except Exception as e:
             self.log.emit(f"  错误: {str(e)}")
             aggregator.add_result(file_item.original_path.name, {"错误": str(e)}, file_item.file_type)
 
         if file_proc:
             file_proc.cleanup_file(file_item)
+
+    def _mark_file_as_extracted(self, file_path: Path):
+        """将已处理的文件重命名，添加'_已提取'后缀"""
+        try:
+            stem = file_path.stem  # 文件名（不含扩展名）
+            suffix = file_path.suffix  # 扩展名
+            new_name = f"{stem}_已提取{suffix}"
+            new_path = file_path.parent / new_name
+
+            # 避免重名冲突
+            counter = 1
+            while new_path.exists():
+                new_name = f"{stem}_已提取_{counter}{suffix}"
+                new_path = file_path.parent / new_name
+                counter += 1
+
+            file_path.rename(new_path)
+            self.log.emit(f"  文件已重命名: {new_name}")
+        except Exception as e:
+            self.log.emit(f"  重命名失败: {e}")
 
 
 class MainWindow(QMainWindow):
@@ -545,20 +781,24 @@ class MainWindow(QMainWindow):
         self.type_btn_group = QButtonGroup()
 
         self.radio_invoice = QRadioButton("发票（内置提示词）")
-        self.radio_other = QRadioButton("其他（自定义提取）")
+        self.radio_text = QRadioButton("文本（自定义提取）")
+        self.radio_table = QRadioButton("表格（数据表提取）")
 
-        # 两个按钮都连接信号
+        # 三个按钮都连接信号
         self.radio_invoice.toggled.connect(self.on_doc_type_toggled)
-        self.radio_other.toggled.connect(self.on_doc_type_toggled)
+        self.radio_text.toggled.connect(self.on_doc_type_toggled)
+        self.radio_table.toggled.connect(self.on_doc_type_toggled)
 
         self.type_btn_group.addButton(self.radio_invoice, 0)
-        self.type_btn_group.addButton(self.radio_other, 1)
+        self.type_btn_group.addButton(self.radio_text, 1)
+        self.type_btn_group.addButton(self.radio_table, 2)
 
-        # 默认选中发票
-        self.radio_invoice.setChecked(True)
+        # 默认选中文本
+        self.radio_text.setChecked(True)
 
         type_layout.addWidget(self.radio_invoice)
-        type_layout.addWidget(self.radio_other)
+        type_layout.addWidget(self.radio_text)
+        type_layout.addWidget(self.radio_table)
 
         type_group.setLayout(type_layout)
         row2_layout.addWidget(type_group, 1)
@@ -582,11 +822,28 @@ class MainWindow(QMainWindow):
         self.requirement_group.setLayout(req_layout)
         layout.addWidget(self.requirement_group)
 
-        # ===== 开始按钮 =====
+        # ===== 操作按钮行 =====
+        action_layout = QHBoxLayout()
+        action_layout.setSpacing(10)
+
         self.start_btn = QPushButton("开始处理")
         self.start_btn.setMinimumHeight(40)
         self.start_btn.clicked.connect(self.start_processing)
-        layout.addWidget(self.start_btn)
+        action_layout.addWidget(self.start_btn)
+
+        self.pause_btn = QPushButton("暂停")
+        self.pause_btn.setMinimumHeight(40)
+        self.pause_btn.setEnabled(False)
+        self.pause_btn.clicked.connect(self.pause_processing)
+        action_layout.addWidget(self.pause_btn)
+
+        self.stop_btn = QPushButton("停止")
+        self.stop_btn.setMinimumHeight(40)
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.clicked.connect(self.stop_processing)
+        action_layout.addWidget(self.stop_btn)
+
+        layout.addLayout(action_layout)
 
         # ===== 进度显示 =====
         progress_layout = QHBoxLayout()
@@ -629,8 +886,10 @@ class MainWindow(QMainWindow):
             if last_used.get("doc_type"):
                 if last_used["doc_type"] == "invoice":
                     self.radio_invoice.setChecked(True)
+                elif last_used["doc_type"] == "table":
+                    self.radio_table.setChecked(True)
                 else:
-                    self.radio_other.setChecked(True)
+                    self.radio_text.setChecked(True)
                 self.on_doc_type_toggled(True)
             if last_used.get("custom_prompt"):
                 self.requirement_input.setText(last_used["custom_prompt"])
@@ -657,8 +916,12 @@ class MainWindow(QMainWindow):
             self.log(f"保存配置失败: {e}")
 
     def browse_folder(self):
+        # 默认打开桌面目录
+        desktop_path = Path.home() / "Desktop"
+        if not desktop_path.exists():
+            desktop_path = Path.home()
         folder = QFileDialog.getExistingDirectory(
-            self, "选择文件夹", str(Path.home())
+            self, "选择文件夹", str(desktop_path)
         )
         if folder:
             self.folder_input.setText(folder)
@@ -668,12 +931,24 @@ class MainWindow(QMainWindow):
         if checked:
             # 懒加载检查UI组件是否存在（可能在load_config时信号触发）
             if hasattr(self, 'requirement_group'):
-                self.requirement_group.setVisible(self.radio_other.isChecked())
+                # 发票不需要提示词，表格和文本需要
+                need_prompt = self.radio_text.isChecked() or self.radio_table.isChecked()
+                self.requirement_group.setVisible(need_prompt)
+
+                # 更新提示词占位符
+                if hasattr(self, 'requirement_input'):
+                    if self.radio_table.isChecked():
+                        self.requirement_input.setPlaceholderText("例如：提取金额、日期、供应商名称等主要列...")
+                    else:
+                        self.requirement_input.setPlaceholderText("例如：提取合同中的甲方名称、乙方名称、合同金额、签订日期、合同有效期...")
+
             if hasattr(self, 'start_btn'):
                 if self.radio_invoice.isChecked():
                     self.start_btn.setText("开始处理（发票）")
+                elif self.radio_table.isChecked():
+                    self.start_btn.setText("开始处理（表格提取）")
                 else:
-                    self.start_btn.setText("开始处理（分析+提取）")
+                    self.start_btn.setText("开始处理（文本提取）")
 
     def start_processing(self):
         # 验证输入
@@ -691,7 +966,14 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "提示", "请输入API Key")
             return
 
-        doc_type = "invoice" if self.radio_invoice.isChecked() else "other"
+        # 确定文档类型
+        if self.radio_invoice.isChecked():
+            doc_type = "invoice"
+        elif self.radio_table.isChecked():
+            doc_type = "table"
+        else:
+            doc_type = "text"
+
         user_requirement = self.requirement_input.toPlainText().strip()
 
         # 保存配置
@@ -700,6 +982,9 @@ class MainWindow(QMainWindow):
         # 禁用按钮
         self.start_btn.setEnabled(False)
         self.browse_btn.setEnabled(False)
+        self.pause_btn.setEnabled(True)
+        self.stop_btn.setEnabled(True)
+        self.pause_btn.setText("暂停")
 
         # 加载配置
         config = self.config_mgr.load_config()
@@ -708,8 +993,9 @@ class MainWindow(QMainWindow):
 
         # 清空日志
         self.log_text.clear()
-        self.log(f"文档类型: {'发票' if doc_type == 'invoice' else '其他'}")
-        if doc_type == "other" and user_requirement:
+        type_names = {"invoice": "发票", "text": "文本", "table": "表格"}
+        self.log(f"文档类型: {type_names.get(doc_type, '未知')}")
+        if doc_type in ("text", "table") and user_requirement:
             self.log(f"用户需求: {user_requirement[:50]}..." if len(user_requirement) > 50 else f"用户需求: {user_requirement}")
 
         # 启动工作线程
@@ -728,6 +1014,9 @@ class MainWindow(QMainWindow):
     def on_finished(self, success, message):
         self.start_btn.setEnabled(True)
         self.browse_btn.setEnabled(True)
+        self.pause_btn.setEnabled(False)
+        self.stop_btn.setEnabled(False)
+        self.pause_btn.setText("暂停")
 
         if success:
             QMessageBox.information(self, "完成", message)
@@ -739,6 +1028,36 @@ class MainWindow(QMainWindow):
 
     def log(self, message):
         self.log_text.append(message)
+
+    def pause_processing(self):
+        """暂停/继续处理"""
+        if not self.worker:
+            return
+
+        if self.worker.is_paused:
+            # 继续
+            self.worker.resume()
+            self.pause_btn.setText("暂停")
+            self.log("已恢复处理")
+        else:
+            # 暂停
+            self.worker.pause()
+            self.pause_btn.setText("继续")
+            self.log("已暂停，点击继续恢复处理")
+
+    def stop_processing(self):
+        """停止处理"""
+        if not self.worker:
+            return
+
+        reply = QMessageBox.question(
+            self, "确认", "确定要停止处理吗？已处理的数据将被保存。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+        )
+
+        if reply == QMessageBox.Yes:
+            self.worker.stop()
+            self.log("正在停止处理...")
 
 
 def main():
