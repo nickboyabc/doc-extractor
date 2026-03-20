@@ -1,0 +1,17 @@
+# 配置（包含API Key）
+config.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# 临时文件
+__temp__/
+
+# IDE
+.vscode/
+.idea/
+*.swp
